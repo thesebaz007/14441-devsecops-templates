@@ -1,0 +1,11 @@
+# Map format (most common in the AzDO vars-files)
+variables:
+  appVarGroup: "0000-sample-app-dev"
+  dotnetSdkVersion: '10.0.x'
+  buildConfiguration: 'Release'
+  app.name: 'sample-api'
+  testResultsDir: '$(System.DefaultWorkingDirectory)/TestResults'
+  coverageThreshold: '80'
+  sonarServiceConnection: 'SonarQube'
+  emptyValue: ''
+  iisPhysicalPath: 'D:\Sites\SampleApi'

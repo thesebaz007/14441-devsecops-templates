@@ -1,0 +1,110 @@
+name: deployment
+
+# MASTER pipeline (workflow_call): ci -> dev -> qa -> prod.
+# Called by the single `.github/workflows/deployment.yml` of each consumer, on PRs from
+# release/vX.Y.Z to main. The prod job is the required check that unlocks the merge.
+
+on:
+  workflow_call:
+    inputs:
+      stack:
+        description: Application stack (dotnet | node).
+        type: string
+        required: true
+      working-directory:
+        description: Folder that contains the application.
+        type: string
+        default: src
+      vars-file-pattern:
+        description: Vars file per environment; {env} is replaced by dev, qa and prod.
+        type: string
+        default: devsecops/vars/vars-files-{env}.yaml
+      gitversion-config:
+        description: GitVersion 6 configuration file.
+        type: string
+        default: devsecops/GitVersion.yml
+      dry-run:
+        description: true = phase 1 (no Azure). false = OIDC login + real deploy.
+        type: boolean
+        default: true
+      runs-on:
+        description: Runner label (replaces AzDO linuxPoolName).
+        type: string
+        default: ubuntu-latest
+    outputs:
+      version:
+        value: ${{ jobs.ci.outputs.version }}
+      artifact-id:
+        value: ${{ jobs.ci.outputs.artifact-id }}
+
+permissions: {}
+
+jobs:
+  ci:
+    name: ci
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      stack: ${{ inputs.stack }}
+      working-directory: ${{ inputs.working-directory }}
+      vars-file-pattern: ${{ inputs.vars-file-pattern }}
+      gitversion-config: ${{ inputs.gitversion-config }}
+      runs-on: ${{ inputs.runs-on }}
+
+  dev:
+    name: dev
+    needs: ci
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: dev
+      stack: ${{ inputs.stack }}
+      version: ${{ needs.ci.outputs.version }}
+      artifact-name: ${{ needs.ci.outputs.artifact-name }}
+      artifact-id: ${{ needs.ci.outputs.artifact-id }}
+      package-sha256: ${{ needs.ci.outputs.package-sha256 }}
+      commit: ${{ needs.ci.outputs.commit }}
+      vars-file-pattern: ${{ inputs.vars-file-pattern }}
+      dry-run: ${{ inputs.dry-run }}
+      runs-on: ${{ inputs.runs-on }}
+
+  qa:
+    name: qa
+    needs: [ci, dev]
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: qa
+      stack: ${{ inputs.stack }}
+      version: ${{ needs.ci.outputs.version }}
+      artifact-name: ${{ needs.ci.outputs.artifact-name }}
+      artifact-id: ${{ needs.ci.outputs.artifact-id }}
+      package-sha256: ${{ needs.ci.outputs.package-sha256 }}
+      commit: ${{ needs.ci.outputs.commit }}
+      vars-file-pattern: ${{ inputs.vars-file-pattern }}
+      dry-run: ${{ inputs.dry-run }}
+      runs-on: ${{ inputs.runs-on }}
+
+  prod:
+    name: prod
+    needs: [ci, qa]
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: prod
+      stack: ${{ inputs.stack }}
+      version: ${{ needs.ci.outputs.version }}
+      artifact-name: ${{ needs.ci.outputs.artifact-name }}
+      artifact-id: ${{ needs.ci.outputs.artifact-id }}
+      package-sha256: ${{ needs.ci.outputs.package-sha256 }}
+      commit: ${{ needs.ci.outputs.commit }}
+      vars-file-pattern: ${{ inputs.vars-file-pattern }}
+      dry-run: ${{ inputs.dry-run }}
+      runs-on: ${{ inputs.runs-on }}

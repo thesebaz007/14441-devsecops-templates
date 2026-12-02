@@ -1,0 +1,2 @@
+variables:
+  isProd: ${{ eq(variables['Build.SourceBranchName'], 'main') }}

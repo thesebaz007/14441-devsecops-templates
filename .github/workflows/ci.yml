@@ -1,0 +1,258 @@
+name: ci
+
+# Build once: compiles, tests and scans the release branch, packages it into ONE artifact and
+# exposes its identity (version, artifact id, sha256) so every deploy job promotes the same bytes.
+
+on:
+  workflow_call:
+    inputs:
+      stack:
+        description: Application stack (dotnet | node).
+        type: string
+        required: true
+      working-directory:
+        description: Folder that contains the application.
+        type: string
+        default: src
+      vars-file-pattern:
+        description: Vars file pattern; {env} is replaced by ci-environment.
+        type: string
+        default: devsecops/vars/vars-files-{env}.yaml
+      ci-environment:
+        description: Which vars file feeds the build settings (dotnetSdkVersion, buildConfiguration...).
+        type: string
+        default: dev
+      gitversion-config:
+        description: GitVersion 6 configuration file.
+        type: string
+        default: devsecops/GitVersion.yml
+      runs-on:
+        description: Runner label (AzDO linuxPoolName).
+        type: string
+        default: ubuntu-latest
+    outputs:
+      version:
+        description: SemVer calculated by GitVersion and validated against release/vX.Y.Z.
+        value: ${{ jobs.build.outputs.version }}
+      artifact-name:
+        value: ${{ jobs.build.outputs.artifact-name }}
+      artifact-id:
+        value: ${{ jobs.build.outputs.artifact-id }}
+      package-sha256:
+        description: sha256 of the deployable package (the zip inside the artifact).
+        value: ${{ jobs.build.outputs.package-sha256 }}
+      commit:
+        value: ${{ jobs.build.outputs.commit }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      artifact-name: ${{ steps.package.outputs.name }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      package-sha256: ${{ steps.package.outputs.sha256 }}
+      commit: ${{ steps.version.outputs.commit }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout release branch (full history for GitVersion)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.head_ref || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Guard - build exactly the commit that triggered the run
+        if: github.event_name == 'pull_request'
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha }}
+        run: |
+          actual="$(git rev-parse HEAD)"
+          if [[ "$actual" != "$EXPECTED" ]]; then
+            echo "::error title=ci::The release branch moved (${EXPECTED::7} -> ${actual::7}). A newer run will build it; this one stops."
+            exit 1
+          fi
+
+      - name: Resolve build vars file
+        id: vars
+        env:
+          PATTERN: ${{ inputs.vars-file-pattern }}
+          CI_ENV: ${{ inputs.ci-environment }}
+        run: echo "file=${PATTERN//\{env\}/$CI_ENV}" >> "$GITHUB_OUTPUT"
+
+      - name: Load build vars
+        uses: thesebaz007/14441-devsecops-templates/actions/load-vars@main
+        with:
+          file: ${{ steps.vars.outputs.file }}
+
+      - name: Install GitVersion 6
+        uses: gittools/actions/gitversion/setup@220647997b450f3e9364b6cf6a357197f17d924b # v4.7.2
+        with:
+          versionSpec: '6.8.x'
+
+      - name: Calculate version
+        id: gitversion
+        uses: gittools/actions/gitversion/execute@220647997b450f3e9364b6cf6a357197f17d924b # v4.7.2
+        with:
+          configFilePath: ${{ inputs.gitversion-config }}
+
+      - name: Validate version against release/vX.Y.Z
+        id: version
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          GV_SEMVER: ${{ steps.gitversion.outputs.semVer }}
+          GV_MMP: ${{ steps.gitversion.outputs.majorMinorPatch }}
+        run: |
+          if [[ ! "$BRANCH" =~ ^release/v?([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error title=version::Branch '$BRANCH' is not release/vX.Y.Z"
+            exit 1
+          fi
+          expected="${BASH_REMATCH[1]}"
+          if [[ "$GV_MMP" != "$expected" || "$GV_SEMVER" != "$expected" ]]; then
+            echo "::error title=version::GitVersion computed ${GV_SEMVER} but the branch says ${expected}. Check devsecops/GitVersion.yml."
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/v${expected}" >/dev/null; then
+            echo "::error title=version::Tag v${expected} already exists: bump the release branch."
+            exit 1
+          fi
+          {
+            echo "version=${expected}"
+            echo "commit=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+          echo "Version ${expected} (GitVersion ${GV_SEMVER}) on $(git rev-parse --short HEAD)"
+
+      # ---------------------------------------------------------------- .NET
+      - name: Setup .NET
+        if: inputs.stack == 'dotnet'
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: ${{ env.DOTNETSDKVERSION || '10.0.x' }}
+
+      - name: Build, test, scan and publish (.NET)
+        if: inputs.stack == 'dotnet'
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          sln=()
+          [[ -n "${RESTORESOLUTION:-}" ]] && sln=("$RESTORESOLUTION")
+          cfg="${BUILDCONFIGURATION:-Release}"
+          results="${TESTRESULTSDIR:-$RUNNER_TEMP/TestResults}"
+
+          dotnet restore "${sln[@]}"
+          dotnet build "${sln[@]}" -c "$cfg" --no-restore -p:Version="$VERSION"
+
+          if [[ "${SKIPUNITTESTS:-false}" == "true" ]]; then
+            echo "::warning title=tests::skipUnitTests=true in the vars file: tests skipped"
+          else
+            dotnet test "${sln[@]}" -c "$cfg" --no-build --logger "trx" --results-directory "$results"
+          fi
+
+          echo "::group::Dependency scan (dotnet list package --vulnerable)"
+          dotnet list "${sln[@]}" package --vulnerable --include-transitive | tee "$RUNNER_TEMP/vuln.txt"
+          echo "::endgroup::"
+          if grep -q "has the following vulnerable packages" "$RUNNER_TEMP/vuln.txt"; then
+            echo "::error title=scan::Vulnerable NuGet packages found (see log)"
+            exit 1
+          fi
+
+          dotnet publish "${PUBLISHPROJECTS:?publishProjects missing in vars file}" -c "$cfg" --no-build \
+            -p:Version="$VERSION" -o "$RUNNER_TEMP/package"
+
+      # ---------------------------------------------------------------- Node / Next.js
+      - name: Setup Node
+        if: inputs.stack == 'node'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODEVERSION || '22' }}
+          cache: npm
+          cache-dependency-path: ${{ inputs.working-directory }}/package-lock.json
+
+      - name: Build, test, scan and package (Node)
+        if: inputs.stack == 'node'
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run lint --if-present
+          if [[ "${SKIPUNITTESTS:-false}" == "true" ]]; then
+            echo "::warning title=tests::skipUnitTests=true in the vars file: tests skipped"
+          else
+            npm test --if-present
+          fi
+          echo "::group::Dependency scan (npm audit, production deps, high+)"
+          npm audit --omit=dev --audit-level=high
+          echo "::endgroup::"
+          APP_VERSION="$VERSION" npm run build
+
+          pkg="$RUNNER_TEMP/package"
+          mkdir -p "$pkg/.next"
+          cp -R .next/standalone/. "$pkg/"
+          cp -R .next/static "$pkg/.next/static"
+          [[ -d public ]] && cp -R public "$pkg/public"
+          true
+
+      # ---------------------------------------------------------------- Package once
+      - name: Package
+        id: package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          COMMIT: ${{ steps.version.outputs.commit }}
+          STACK: ${{ inputs.stack }}
+        run: |
+          set -euo pipefail
+          pkg="$RUNNER_TEMP/package"
+          jq -n --arg version "$VERSION" --arg commit "$COMMIT" --arg stack "$STACK" \
+                --arg repo "$GITHUB_REPOSITORY" --arg run "$GITHUB_RUN_ID" \
+                --arg built "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                '{version:$version, commit:$commit, stack:$stack, repository:$repo, runId:$run, builtAt:$built}' \
+                > "$pkg/version.json"
+          name="${PIPELINEARTIFACTNAME:-drop}-${VERSION}"
+          mkdir -p "$RUNNER_TEMP/out"
+          (cd "$pkg" && zip -qr "$RUNNER_TEMP/out/${name}.zip" .)
+          sha="$(sha256sum "$RUNNER_TEMP/out/${name}.zip" | cut -d' ' -f1)"
+          {
+            echo "name=${name}"
+            echo "sha256=${sha}"
+            echo "path=$RUNNER_TEMP/out/${name}.zip"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact (the only build of this release)
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: ${{ steps.package.outputs.path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Summary
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          NAME: ${{ steps.package.outputs.name }}
+          ID: ${{ steps.upload.outputs.artifact-id }}
+          SHA: ${{ steps.package.outputs.sha256 }}
+          COMMIT: ${{ steps.version.outputs.commit }}
+        run: |
+          {
+            echo "### ci: build once"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Version | \`${VERSION}\` |"
+            echo "| Commit | \`${COMMIT}\` |"
+            echo "| Artifact | \`${NAME}\` (id \`${ID}\`) |"
+            echo "| Package sha256 | \`${SHA}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "ARTIFACT name=${NAME} id=${ID} sha256=${SHA}"

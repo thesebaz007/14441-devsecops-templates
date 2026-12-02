@@ -1,0 +1,178 @@
+name: deploy
+
+# Deploys ONE environment. dev, qa and prod run exactly this logic; only `environment` changes.
+# The artifact is never rebuilt here: it is downloaded by id and its sha256 is checked against
+# the one CI produced (build once, promote).
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: GitHub Environment (dev | qa | prod). Protection rules live there.
+        type: string
+        required: true
+      stack:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      artifact-name:
+        type: string
+        required: true
+      artifact-id:
+        type: string
+        required: true
+      package-sha256:
+        type: string
+        required: true
+      commit:
+        description: Commit CI built; vars files are read from the same commit.
+        type: string
+        required: true
+      vars-file-pattern:
+        type: string
+        default: devsecops/vars/vars-files-{env}.yaml
+      dry-run:
+        description: Phase 1 = true (no Azure). Phase 2 = false (OIDC login + real deploy).
+        type: boolean
+        default: true
+      runs-on:
+        type: string
+        default: ubuntu-latest
+    outputs:
+      artifact-id:
+        value: ${{ jobs.deploy.outputs.artifact-id }}
+      package-sha256:
+        value: ${{ jobs.deploy.outputs.package-sha256 }}
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: deploy
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 30
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ steps.plan.outputs.url }}
+    outputs:
+      artifact-id: ${{ inputs.artifact-id }}
+      package-sha256: ${{ steps.verify.outputs.sha256 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout vars (same commit CI built)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      - name: Resolve vars file for ${{ inputs.environment }}
+        id: vars
+        env:
+          PATTERN: ${{ inputs.vars-file-pattern }}
+          ENV_NAME: ${{ inputs.environment }}
+        run: echo "file=${PATTERN//\{env\}/$ENV_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Load vars
+        id: load
+        uses: thesebaz007/14441-devsecops-templates/actions/load-vars@main
+        with:
+          file: ${{ steps.vars.outputs.file }}
+
+      - name: Download the artifact CI built (by id)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ inputs.artifact-id }}
+          path: ${{ runner.temp }}/artifact
+          digest-mismatch: error
+
+      - name: Verify it is the same package
+        id: verify
+        env:
+          EXPECTED: ${{ inputs.package-sha256 }}
+          NAME: ${{ inputs.artifact-name }}
+          ID: ${{ inputs.artifact-id }}
+        run: |
+          set -euo pipefail
+          zip="$(find "$RUNNER_TEMP/artifact" -type f -name "${NAME}.zip" | head -n1)"
+          if [[ -z "$zip" ]]; then
+            echo "::error title=promote::${NAME}.zip not found in artifact ${ID}"; ls -R "$RUNNER_TEMP/artifact"; exit 1
+          fi
+          actual="$(sha256sum "$zip" | cut -d' ' -f1)"
+          if [[ "$actual" != "$EXPECTED" ]]; then
+            echo "::error title=promote::sha256 mismatch: CI built ${EXPECTED}, received ${actual}"; exit 1
+          fi
+          {
+            echo "sha256=${actual}"
+            echo "zip=${zip}"
+          } >> "$GITHUB_OUTPUT"
+          echo "PROMOTE env=${GITHUB_JOB} artifact-id=${ID} sha256=${actual}"
+          unzip -p "$zip" version.json | jq .
+
+      - name: Deployment plan
+        id: plan
+        env:
+          ENV_NAME: ${{ inputs.environment }}
+          STACK: ${{ inputs.stack }}
+          VERSION: ${{ inputs.version }}
+          ID: ${{ inputs.artifact-id }}
+          SHA: ${{ steps.verify.outputs.sha256 }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          VARS_FILE: ${{ steps.vars.outputs.file }}
+          VARS_JSON: ${{ steps.load.outputs.json }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${WEBAPPNAME:-}" ]]; then
+            target="Azure App Service \`${WEBAPPNAME}\` (rg \`${RESOURCEGROUP:-?}\`)"
+          elif [[ -n "${IISSITENAME:-}" ]]; then
+            target="IIS site \`${IISSITENAME}\` / app pool \`${IISAPPPOOLNAME:-?}\` -> \`${IISPHYSICALPATH:-?}\` (backup \`${IISBACKUPFOLDER:-?}\`, keeps ${IISBACKUPRETENTIONDAYS:-?} days)"
+          else
+            target="(no target vars: set webAppName or iisSiteName)"
+          fi
+          url="${APPURL:-${IISSITEURL:-}}"
+          echo "url=${url}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### ${ENV_NAME}: $( [[ "$DRY_RUN" == "true" ]] && echo 'dry-run' || echo 'deploy' )"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Version | \`${VERSION}\` |"
+            echo "| Artifact id | \`${ID}\` |"
+            echo "| Package sha256 | \`${SHA}\` (verified) |"
+            echo "| Stack | ${STACK} |"
+            echo "| Target | ${target} |"
+            echo "| URL | ${url:-n/a} |"
+            echo "| Vars file | \`${VARS_FILE}\` |"
+            echo
+            echo "<details><summary>Variables loaded</summary>"
+            echo
+            echo "| Name | Value |"
+            echo "|---|---|"
+            jq -r 'to_entries[] | "| `\(.key)` | `\(.value)` |"' <<<"$VARS_JSON"
+            echo
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$DRY_RUN" == "true" ]]; then
+            echo "DRY-RUN: would deploy ${VERSION} (artifact ${ID}, sha256 ${SHA}) to ${ENV_NAME}: ${target}"
+          fi
+
+      # ---------------------------------------------------------------- Phase 2 (real)
+      - name: Azure login (OIDC)
+        if: ${{ !inputs.dry-run }}
+        uses: thesebaz007/14441-devsecops-templates/actions/azure-login@main
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy to Azure App Service
+        if: ${{ !inputs.dry-run }}
+        uses: azure/webapps-deploy@5cfb776471c748b351e1ebf5770e208a54ace016 # v2.2.19
+        with:
+          app-name: ${{ env.WEBAPPNAME }}
+          slot-name: ${{ env.WEBAPPSLOT || 'production' }}
+          package: ${{ steps.verify.outputs.zip }}

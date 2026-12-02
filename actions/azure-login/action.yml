@@ -1,0 +1,40 @@
+name: Azure login (OIDC)
+description: >-
+  Logs in to Azure with OpenID Connect (no stored credentials). The caller job needs
+  `permissions: id-token: write` and a federated credential in Entra ID whose subject is
+  `repo:<owner>/<repo>:environment:<env>`. Pass client/tenant/subscription from the
+  GitHub Environment variables (AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID).
+inputs:
+  client-id:
+    description: App registration (or user-assigned identity) client id.
+    required: true
+  tenant-id:
+    description: Entra ID tenant id.
+    required: true
+  subscription-id:
+    description: Target subscription id.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Validate inputs
+      shell: bash
+      env:
+        CLIENT_ID: ${{ inputs.client-id }}
+        TENANT_ID: ${{ inputs.tenant-id }}
+        SUBSCRIPTION_ID: ${{ inputs.subscription-id }}
+      run: |
+        missing=()
+        [[ -n "$CLIENT_ID" ]] || missing+=(AZURE_CLIENT_ID)
+        [[ -n "$TENANT_ID" ]] || missing+=(AZURE_TENANT_ID)
+        [[ -n "$SUBSCRIPTION_ID" ]] || missing+=(AZURE_SUBSCRIPTION_ID)
+        if (( ${#missing[@]} )); then
+          echo "::error title=azure-login::Missing environment variables: ${missing[*]}. Set them in Settings > Environments > ${GITHUB_JOB}."
+          exit 1
+        fi
+    - name: azure/login (OIDC)
+      uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+      with:
+        client-id: ${{ inputs.client-id }}
+        tenant-id: ${{ inputs.tenant-id }}
+        subscription-id: ${{ inputs.subscription-id }}
