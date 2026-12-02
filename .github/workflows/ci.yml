@@ -100,6 +100,10 @@ jobs:
       - name: Calculate version
         id: gitversion
         uses: gittools/actions/gitversion/execute@220647997b450f3e9364b6cf6a357197f17d924b # v4.7.2
+        env:
+          # In pull_request runs GITHUB_REF is refs/pull/N/merge and GitVersion would version the PR
+          # (label PullRequestN). Point it at the release branch we checked out instead.
+          GITHUB_REF: refs/heads/${{ github.head_ref || github.ref_name }}
         with:
           configFilePath: ${{ inputs.gitversion-config }}
 
