@@ -123,8 +123,10 @@ jobs:
             echo "::error title=version::Tag v${expected} already exists: bump the release branch."
             exit 1
           fi
-          echo "version=${expected}" >> "$GITHUB_OUTPUT"
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=${expected}"
+            echo "commit=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
           echo "Version ${expected} (GitVersion ${GV_SEMVER}) on $(git rev-parse --short HEAD)"
 
       # ---------------------------------------------------------------- .NET
@@ -141,21 +143,22 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          sln="${RESTORESOLUTION:-}"
+          sln=()
+          [[ -n "${RESTORESOLUTION:-}" ]] && sln=("$RESTORESOLUTION")
           cfg="${BUILDCONFIGURATION:-Release}"
           results="${TESTRESULTSDIR:-$RUNNER_TEMP/TestResults}"
 
-          dotnet restore $sln
-          dotnet build $sln -c "$cfg" --no-restore -p:Version="$VERSION"
+          dotnet restore "${sln[@]}"
+          dotnet build "${sln[@]}" -c "$cfg" --no-restore -p:Version="$VERSION"
 
           if [[ "${SKIPUNITTESTS:-false}" == "true" ]]; then
             echo "::warning title=tests::skipUnitTests=true in the vars file: tests skipped"
           else
-            dotnet test $sln -c "$cfg" --no-build --logger "trx" --results-directory "$results"
+            dotnet test "${sln[@]}" -c "$cfg" --no-build --logger "trx" --results-directory "$results"
           fi
 
           echo "::group::Dependency scan (dotnet list package --vulnerable)"
-          dotnet list $sln package --vulnerable --include-transitive | tee "$RUNNER_TEMP/vuln.txt"
+          dotnet list "${sln[@]}" package --vulnerable --include-transitive | tee "$RUNNER_TEMP/vuln.txt"
           echo "::endgroup::"
           if grep -q "has the following vulnerable packages" "$RUNNER_TEMP/vuln.txt"; then
             echo "::error title=scan::Vulnerable NuGet packages found (see log)"
@@ -220,9 +223,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/out"
           (cd "$pkg" && zip -qr "$RUNNER_TEMP/out/${name}.zip" .)
           sha="$(sha256sum "$RUNNER_TEMP/out/${name}.zip" | cut -d' ' -f1)"
-          echo "name=${name}" >> "$GITHUB_OUTPUT"
-          echo "sha256=${sha}" >> "$GITHUB_OUTPUT"
-          echo "path=$RUNNER_TEMP/out/${name}.zip" >> "$GITHUB_OUTPUT"
+          {
+            echo "name=${name}"
+            echo "sha256=${sha}"
+            echo "path=$RUNNER_TEMP/out/${name}.zip"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Upload artifact (the only build of this release)
         id: upload

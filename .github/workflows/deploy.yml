@@ -107,8 +107,10 @@ jobs:
           if [[ "$actual" != "$EXPECTED" ]]; then
             echo "::error title=promote::sha256 mismatch: CI built ${EXPECTED}, received ${actual}"; exit 1
           fi
-          echo "sha256=${actual}" >> "$GITHUB_OUTPUT"
-          echo "zip=${zip}" >> "$GITHUB_OUTPUT"
+          {
+            echo "sha256=${actual}"
+            echo "zip=${zip}"
+          } >> "$GITHUB_OUTPUT"
           echo "PROMOTE env=${GITHUB_JOB} artifact-id=${ID} sha256=${actual}"
           unzip -p "$zip" version.json | jq .
 
