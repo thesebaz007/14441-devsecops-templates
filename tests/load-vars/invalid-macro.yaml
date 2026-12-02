@@ -1,0 +1,3 @@
+variables:
+  projectName: sample
+  publishPath: '$(projectName)/publish'

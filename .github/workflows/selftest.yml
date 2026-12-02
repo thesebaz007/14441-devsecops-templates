@@ -1,0 +1,106 @@
+name: selftest
+
+# Validates the templates themselves: actionlint + shellcheck + parser tests.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: selftest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: actionlint
+        run: |
+          docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint:1.7.12 -color
+      - name: shellcheck
+        run: shellcheck actions/load-vars/load-vars.sh
+
+  parser:
+    name: load-vars tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Map format
+        id: map
+        uses: ./actions/load-vars
+        with:
+          file: tests/load-vars/valid-map.yaml
+      - name: List format
+        id: list
+        uses: ./actions/load-vars
+        with:
+          file: tests/load-vars/valid-list.yaml
+      - name: Assert valid files
+        env:
+          MAP: ${{ steps.map.outputs.json }}
+          LIST: ${{ steps.list.outputs.json }}
+        run: |
+          set -euo pipefail
+          check() { [[ "$2" == "$3" ]] || { echo "::error::$1 expected '$3' got '$2'"; exit 1; }; }
+          check map.APP_NAME           "$(jq -r .APP_NAME <<<"$MAP")"           sample-api
+          check map.DOTNETSDKVERSION   "$(jq -r .DOTNETSDKVERSION <<<"$MAP")"   10.0.x
+          check map.TESTRESULTSDIR     "$(jq -r .TESTRESULTSDIR <<<"$MAP")"     "$GITHUB_WORKSPACE/TestResults"
+          check map.APPVARGROUP-absent "$(jq -r 'has("APPVARGROUP")' <<<"$MAP")" false
+          check list.APP_NAME          "$(jq -r .APP_NAME <<<"$LIST")"          sample-api
+          check list.REPLICAS          "$(jq -r .REPLICAS <<<"$LIST")"          3
+          check env.APP_NAME           "$APP_NAME"                             sample-api
+          echo "valid files OK"
+
+      - name: Invalid - group
+        id: group
+        continue-on-error: true
+        uses: ./actions/load-vars
+        with: { file: tests/load-vars/invalid-group.yaml }
+      - name: Invalid - template
+        id: template
+        continue-on-error: true
+        uses: ./actions/load-vars
+        with: { file: tests/load-vars/invalid-template.yaml }
+      - name: Invalid - expression
+        id: expression
+        continue-on-error: true
+        uses: ./actions/load-vars
+        with: { file: tests/load-vars/invalid-expression.yaml }
+      - name: Invalid - macro
+        id: macro
+        continue-on-error: true
+        uses: ./actions/load-vars
+        with: { file: tests/load-vars/invalid-macro.yaml }
+      - name: Invalid - secret
+        id: secret
+        continue-on-error: true
+        uses: ./actions/load-vars
+        with: { file: tests/load-vars/invalid-secret.yaml }
+      - name: Assert invalid files failed
+        env:
+          OUTCOMES: >-
+            group=${{ steps.group.outcome }}
+            template=${{ steps.template.outcome }}
+            expression=${{ steps.expression.outcome }}
+            macro=${{ steps.macro.outcome }}
+            secret=${{ steps.secret.outcome }}
+        run: |
+          rc=0
+          for o in $OUTCOMES; do
+            if [[ "${o#*=}" != "failure" ]]; then echo "::error::${o%%=*} should have failed (${o#*=})"; rc=1; else echo "${o%%=*}: failed as expected"; fi
+          done
+          exit $rc

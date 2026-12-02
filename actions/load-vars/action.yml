@@ -1,0 +1,40 @@
+name: Load AzDO vars file
+description: >-
+  Parses an Azure DevOps "variables:" file (map or name/value list), normalises the names like
+  AzDO does (UPPERCASE, '.' -> '_') and exports them to $GITHUB_ENV. Fails fast on variable
+  groups, templates, template expressions and non-whitelisted $(var) macros.
+inputs:
+  file:
+    description: Path to the vars file, relative to the workspace.
+    required: true
+  ignore:
+    description: Comma-separated names to skip with a warning (AzDO-only plumbing).
+    required: false
+    default: appVarGroup
+  export-env:
+    description: Append the variables to $GITHUB_ENV.
+    required: false
+    default: 'true'
+  prefix:
+    description: Optional prefix for every exported name.
+    required: false
+    default: ''
+outputs:
+  json:
+    description: All loaded variables as a JSON object (normalised name -> value).
+    value: ${{ steps.load.outputs.json }}
+  count:
+    description: Number of variables loaded.
+    value: ${{ steps.load.outputs.count }}
+runs:
+  using: composite
+  steps:
+    - name: Parse ${{ inputs.file }}
+      id: load
+      shell: bash
+      env:
+        LV_FILE: ${{ inputs.file }}
+        LV_IGNORE: ${{ inputs.ignore }}
+        LV_EXPORT_ENV: ${{ inputs.export-env }}
+        LV_PREFIX: ${{ inputs.prefix }}
+      run: bash "$GITHUB_ACTION_PATH/load-vars.sh" "$LV_FILE"

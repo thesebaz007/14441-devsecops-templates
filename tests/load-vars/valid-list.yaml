@@ -1,0 +1,10 @@
+# List format (name/value pairs)
+variables:
+  - name: dotnetSdkVersion
+    value: '10.0.x'
+  - name: app.name
+    value: sample-api
+  - name: replicas
+    value: 3
+  - name: featureFlag
+    value: true

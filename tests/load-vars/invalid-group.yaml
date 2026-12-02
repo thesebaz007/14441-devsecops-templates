@@ -1,0 +1,4 @@
+variables:
+  - group: shared-library-dev
+  - name: app.name
+    value: sample-api
