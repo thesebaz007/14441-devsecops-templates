@@ -97,11 +97,23 @@ jobs:
         with:
           versionSpec: '6.8.x'
 
+      # gitversion/execute reads GITHUB_REF, which in pull_request runs is refs/pull/N/merge and
+      # cannot be overridden (the runner owns GITHUB_*). So we run the tool installed by
+      # gitversion/setup directly, pointing GITHUB_REF at the release branch we checked out.
       - name: Calculate version
         id: gitversion
-        uses: gittools/actions/gitversion/execute@220647997b450f3e9364b6cf6a357197f17d924b # v4.7.2
-        with:
-          configFilePath: ${{ inputs.gitversion-config }}
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          CONFIG: ${{ inputs.gitversion-config }}
+        run: |
+          set -euo pipefail
+          json="$(GITHUB_REF="refs/heads/${BRANCH}" "${GITVERSION_PATH}/dotnet-gitversion" --roll-forward Major                     "$GITHUB_WORKSPACE" /config "$CONFIG" /output json)"
+          jq '{SemVer, MajorMinorPatch, FullSemVer, BranchName, Sha}' <<<"$json"
+          {
+            echo "semVer=$(jq -r .SemVer <<<"$json")"
+            echo "majorMinorPatch=$(jq -r .MajorMinorPatch <<<"$json")"
+            echo "fullSemVer=$(jq -r .FullSemVer <<<"$json")"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Validate version against release/vX.Y.Z
         id: version

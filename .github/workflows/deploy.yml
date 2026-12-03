@@ -97,6 +97,7 @@ jobs:
           EXPECTED: ${{ inputs.package-sha256 }}
           NAME: ${{ inputs.artifact-name }}
           ID: ${{ inputs.artifact-id }}
+          ENV_NAME: ${{ inputs.environment }}
         run: |
           set -euo pipefail
           zip="$(find "$RUNNER_TEMP/artifact" -type f -name "${NAME}.zip" | head -n1)"
@@ -111,7 +112,7 @@ jobs:
             echo "sha256=${actual}"
             echo "zip=${zip}"
           } >> "$GITHUB_OUTPUT"
-          echo "PROMOTE env=${GITHUB_JOB} artifact-id=${ID} sha256=${actual}"
+          echo "PROMOTE env=${ENV_NAME} artifact-id=${ID} sha256=${actual}"
           unzip -p "$zip" version.json | jq .
 
       - name: Deployment plan
