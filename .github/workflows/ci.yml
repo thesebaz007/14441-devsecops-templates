@@ -214,6 +214,11 @@ jobs:
           cp -R .next/standalone/. "$pkg/"
           cp -R .next/static "$pkg/.next/static"
           [[ -d public ]] && cp -R public "$pkg/public"
+          # App Service (Oryx) runs `npm start` when no startup command is set. The standalone
+          # package.json keeps the project's script (e.g. node .next/standalone/server.js), which
+          # does not exist inside the package: point it at the packaged server.
+          jq '.scripts = ((.scripts // {}) | .start = "node server.js")' "$pkg/package.json" > "$pkg/package.json.tmp"
+          mv "$pkg/package.json.tmp" "$pkg/package.json"
           true
 
       # ---------------------------------------------------------------- Package once
