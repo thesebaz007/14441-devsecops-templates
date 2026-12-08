@@ -30,6 +30,7 @@ Vive como *docs-as-code* en este repo: se edita por PR y el portal la renderiza.
 - [Rollback](runbooks/rollback.md)
 - [Hotfix](runbooks/hotfix.md)
 - [El tren falló: diagnóstico rápido](runbooks/troubleshooting.md)
+- [Deploy on-prem a IIS con runner self-hosted](runbooks/iis-self-hosted.md)
 
 ## Decisiones (ADR)
 

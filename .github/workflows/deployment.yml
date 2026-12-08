@@ -31,6 +31,12 @@ on:
         description: Runner label (replaces AzDO linuxPoolName).
         type: string
         default: ubuntu-latest
+      deploy-runs-on:
+        description: >-
+          JSON map env -> runner label for the deploy jobs, e.g. '{"dev":"iis-dev"}' to deploy dev from a
+          self-hosted Windows runner to IIS. Environments not listed use runs-on. CI always uses runs-on.
+        type: string
+        default: '{}'
     outputs:
       version:
         value: ${{ jobs.ci.outputs.version }}
@@ -69,7 +75,7 @@ jobs:
       commit: ${{ needs.ci.outputs.commit }}
       vars-file-pattern: ${{ inputs.vars-file-pattern }}
       dry-run: ${{ inputs.dry-run }}
-      runs-on: ${{ inputs.runs-on }}
+      runs-on: ${{ fromJSON(inputs.deploy-runs-on).dev || inputs.runs-on }}
 
   qa:
     name: qa
@@ -88,7 +94,7 @@ jobs:
       commit: ${{ needs.ci.outputs.commit }}
       vars-file-pattern: ${{ inputs.vars-file-pattern }}
       dry-run: ${{ inputs.dry-run }}
-      runs-on: ${{ inputs.runs-on }}
+      runs-on: ${{ fromJSON(inputs.deploy-runs-on).qa || inputs.runs-on }}
 
   prod:
     name: prod
@@ -107,4 +113,4 @@ jobs:
       commit: ${{ needs.ci.outputs.commit }}
       vars-file-pattern: ${{ inputs.vars-file-pattern }}
       dry-run: ${{ inputs.dry-run }}
-      runs-on: ${{ inputs.runs-on }}
+      runs-on: ${{ fromJSON(inputs.deploy-runs-on).prod || inputs.runs-on }}
