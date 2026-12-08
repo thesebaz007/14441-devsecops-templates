@@ -113,7 +113,8 @@ jobs:
             echo "zip=${zip}"
           } >> "$GITHUB_OUTPUT"
           echo "PROMOTE env=${ENV_NAME} artifact-id=${ID} sha256=${actual}"
-          unzip -p "$zip" version.json | jq .
+          # Informational only; Git Bash on a self-hosted Windows runner may lack unzip.
+          if command -v unzip >/dev/null; then unzip -p "$zip" version.json | jq . || true; fi
 
       - name: Deployment plan
         id: plan
@@ -162,8 +163,10 @@ jobs:
           fi
 
       # ---------------------------------------------------------------- Phase 2 (real)
+      # Target comes from the vars file: webAppName -> App Service; else iisSiteName -> IIS on a
+      # self-hosted Windows runner (deployment.yml `deploy-runs-on`).
       - name: Azure login (OIDC)
-        if: ${{ !inputs.dry-run }}
+        if: ${{ !inputs.dry-run && env.WEBAPPNAME }}
         uses: thesebaz007/14441-devsecops-templates/actions/azure-login@main
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
@@ -171,9 +174,100 @@ jobs:
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       - name: Deploy to Azure App Service
-        if: ${{ !inputs.dry-run }}
+        if: ${{ !inputs.dry-run && env.WEBAPPNAME }}
         uses: azure/webapps-deploy@5cfb776471c748b351e1ebf5770e208a54ace016 # v2.2.19
         with:
           app-name: ${{ env.WEBAPPNAME }}
           slot-name: ${{ env.WEBAPPSLOT || 'production' }}
           package: ${{ steps.verify.outputs.zip }}
+
+      # IIS on-prem, same steps as the AzDO IIS stage: stop pool -> backup -> mirror (keeping
+      # iisFoldersToPreserve) -> ASPNETCORE_ENVIRONMENT in web.config -> start -> health check.
+      # A failed health check restores the backup and fails the job. Windows PowerShell 5.1.
+      - name: Deploy to IIS (self-hosted Windows runner)
+        if: ${{ !inputs.dry-run && !env.WEBAPPNAME && env.IISSITENAME }}
+        shell: powershell
+        env:
+          ZIP: ${{ steps.verify.outputs.zip }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Import-Module WebAdministration
+          $site = $env:IISSITENAME; $pool = $env:IISAPPPOOLNAME; $path = $env:IISPHYSICALPATH
+          $backupRoot = $env:IISBACKUPFOLDER
+          $keep = if ($env:IISBACKUPRETENTIONDAYS) { [int]$env:IISBACKUPRETENTIONDAYS } else { 5 }
+          $preserve = @("$env:IISFOLDERSTOPRESERVE" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+          foreach ($v in 'IISAPPPOOLNAME', 'IISPHYSICALPATH', 'IISBACKUPFOLDER') {
+            if (-not [Environment]::GetEnvironmentVariable($v)) { throw "$v missing in the vars file" }
+          }
+          if (-not (Test-Path "IIS:\Sites\$site")) { throw "IIS site '$site' not found on $env:COMPUTERNAME" }
+          if (-not (Test-Path "IIS:\AppPools\$pool")) { throw "IIS app pool '$pool' not found on $env:COMPUTERNAME" }
+
+          $stage = Join-Path $env:RUNNER_TEMP 'iis-package'
+          Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+          Expand-Archive -LiteralPath $env:ZIP -DestinationPath $stage
+
+          # web.config token: ASPNETCORE_ENVIRONMENT from the vars file.
+          $wc = Join-Path $stage 'web.config'
+          if ($env:ASPNETCORE_ENVIRONMENT -and (Test-Path $wc)) {
+            [xml]$x = Get-Content -LiteralPath $wc -Raw
+            $anc = $x.SelectSingleNode('//aspNetCore')
+            if ($anc) {
+              $vars = $anc.SelectSingleNode('environmentVariables')
+              if (-not $vars) { $vars = $anc.AppendChild($x.CreateElement('environmentVariables')) }
+              $ev = $vars.SelectSingleNode("environmentVariable[@name='ASPNETCORE_ENVIRONMENT']")
+              if (-not $ev) { $ev = $vars.AppendChild($x.CreateElement('environmentVariable')); $ev.SetAttribute('name', 'ASPNETCORE_ENVIRONMENT') }
+              $ev.SetAttribute('value', $env:ASPNETCORE_ENVIRONMENT)
+              $x.Save($wc)
+            }
+          }
+
+          function Set-Pool([string]$state) {
+            $current = (Get-WebAppPoolState -Name $pool).Value
+            if ($state -eq 'Stopped' -and $current -ne 'Stopped') { Stop-WebAppPool -Name $pool }
+            if ($state -eq 'Started' -and $current -ne 'Started') { Start-WebAppPool -Name $pool }
+            for ($i = 0; $i -lt 30 -and (Get-WebAppPoolState -Name $pool).Value -ne $state; $i++) { Start-Sleep 1 }
+            if ((Get-WebAppPoolState -Name $pool).Value -ne $state) { throw "app pool '$pool' did not reach $state" }
+          }
+          function Sync-Folder([string]$from, [string]$to) {
+            $rc = @($from, $to, '/MIR', '/R:3', '/W:5', '/NP', '/NFL', '/NDL', '/NJH')
+            if ($preserve.Count) { $rc += '/XD'; $rc += $preserve }
+            & robocopy @rc | Out-Host
+            if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE)" }
+            $global:LASTEXITCODE = 0
+          }
+          function Test-Health {
+            if (-not $env:IISSITEURL) { Write-Host 'No iisSiteUrl: health check skipped'; return $true }
+            for ($i = 1; $i -le 12; $i++) {
+              try {
+                $r = Invoke-WebRequest -Uri $env:IISSITEURL -UseBasicParsing -TimeoutSec 30
+                if ($r.StatusCode -eq 200) { Write-Host "Health OK ($($r.StatusCode)) $env:IISSITEURL"; return $true }
+              } catch { Write-Host "try ${i}: $($_.Exception.Message)" }
+              Start-Sleep 5
+            }
+            return $false
+          }
+
+          New-Item -ItemType Directory -Force $path, $backupRoot | Out-Null
+          Set-Pool 'Stopped'
+          $backup = $null
+          if (Get-ChildItem -LiteralPath $path -Force) {
+            $backup = Join-Path $backupRoot ("{0}-{1}" -f $site, (Get-Date -Format 'yyyyMMdd-HHmmss'))
+            Sync-Folder $path $backup
+            Write-Host "Backup: $backup"
+          }
+          Get-ChildItem -LiteralPath $backupRoot -Directory -Filter "$site-*" |
+            Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-$keep) } |
+            Remove-Item -Recurse -Force
+          Sync-Folder $stage $path
+          Set-Pool 'Started'
+
+          if (-not (Test-Health)) {
+            if ($backup) {
+              Write-Host "::warning title=iis::health check failed, restoring $backup"
+              Set-Pool 'Stopped'; Sync-Folder $backup $path; Set-Pool 'Started'
+            }
+            throw "health check failed for $env:IISSITEURL after deploying $env:VERSION"
+          }
+          [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY,
+            "| IIS | ``$site`` / pool ``$pool`` on ``$env:COMPUTERNAME`` -> ``$path`` (backup ``$backup``) |`n")

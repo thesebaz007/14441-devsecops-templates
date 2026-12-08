@@ -44,6 +44,8 @@ Mínimo por stack, en `vars-files-dev.yaml` (CI lee el de dev para compilar):
 | `dotnetSdkVersion`, `restoreSolution`, `publishProjects` | `nodeVersion` (y `package-lock.json` en `src/`) |
 
 Por ambiente, el destino: `webAppName` + `resourceGroup` (App Service) o el bloque `iis*` (IIS), y `appUrl`.
+Para IIS, ese ambiente se despliega desde un runner self-hosted: `deploy-runs-on` en el `deployment.yml`
+(ver [Deploy on-prem a IIS](runbooks/iis-self-hosted.md)).
 
 > [!WARNING]
 > Ningún secreto en estos archivos. El parser falla si un nombre parece un secreto (`*Token`, `*Password`...).

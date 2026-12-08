@@ -22,4 +22,5 @@ Después abre igual la release de revert (camino A) para que `main` vuelva a ser
 
 > [!NOTE]
 > En IIS on-prem el orquestador de AzDO guardaba un backup (`iisBackupFolder`, `iisBackupRetentionDays`).
-> Al migrar el deploy IIS a un runner self-hosted, se conserva esa lógica en el paso de deploy.
+> El paso "Deploy to IIS" conserva esa lógica: respalda en `iisBackupFolder\<site>-<fecha>` y, si falla el
+> health check, restaura solo. Ver [Deploy on-prem a IIS](iis-self-hosted.md).
