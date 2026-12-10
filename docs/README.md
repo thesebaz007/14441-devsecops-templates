@@ -28,6 +28,7 @@ Vive como *docs-as-code* en este repo: se edita por PR y el portal la renderiza.
 
 - [Aprobar un despliegue a prod](runbooks/aprobar-prod.md)
 - [Rollback](runbooks/rollback.md)
+- [Desplegar una versión ya liberada (portal / IssueOps)](runbooks/deploy-version.md)
 - [Hotfix](runbooks/hotfix.md)
 - [El tren falló: diagnóstico rápido](runbooks/troubleshooting.md)
 - [Deploy on-prem a IIS con runner self-hosted](runbooks/iis-self-hosted.md)

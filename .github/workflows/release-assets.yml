@@ -1,0 +1,100 @@
+name: release-assets
+
+# Post-merge, after tag-release: attaches to the GitHub Release vX.Y.Z the zip the train built and
+# deployed to prod (and its .sha256), taken from the train run of the merged PR. Not rebuilt.
+# deploy-release.yml uses it to redeploy that exact version later (run artifacts expire in 30 days).
+#
+# Separate from tag-release on purpose: it needs `actions: read`, and a caller that does not
+# grant it would fail to start. Callers opt in with a job like:
+#
+#   assets:
+#     needs: tag
+#     if: needs.tag.outputs.tag != ''
+#     permissions: { contents: write, actions: read }
+#     uses: thesebaz007/14441-devsecops-templates/.github/workflows/release-assets.yml@main
+#     with:
+#       tag: ${{ needs.tag.outputs.tag }}
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag (vX.Y.Z) created by tag-release.
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  attach:
+    name: attach package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write   # upload Release assets
+      actions: read     # find the train run and download its artifact
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Find the package the train deployed
+        id: pkg
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error title=release asset::'${TAG}' is not vX.Y.Z"; exit 1; }
+          commit="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq .sha)"
+          head="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${commit}/pulls" \
+                    --jq '[.[] | select(.merged_at != null) | .head.sha][0] // empty' 2>/dev/null || true)"
+          run=""
+          if [[ -n "$head" ]]; then
+            run="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${head}&event=pull_request&status=success&per_page=20" \
+                     --jq '[.workflow_runs[] | select(.path | endswith("/deployment.yml"))][0].id // empty')"
+          fi
+          if [[ -z "$run" ]]; then
+            echo "::warning title=release asset::No successful train run for ${head:-the PR of ${TAG}}: ${TAG} has no package and cannot be redeployed with deploy-release."
+            exit 0
+          fi
+          artifact="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run}/artifacts?per_page=100" \
+                      | jq -r --arg suffix "-${TAG#v}" \
+                          '[.artifacts[] | select((.expired | not) and (.name | endswith($suffix)))][0]
+                           | if . then "\(.id) \(.name)" else empty end')"
+          if [[ -z "$artifact" ]]; then
+            echo "::warning title=release asset::Run ${run} has no artifact for ${TAG}: the Release has no package."
+            exit 0
+          fi
+          read -r id name <<< "$artifact"
+          echo "Package of ${TAG}: artifact ${name} (id ${id}) from run ${run}"
+          {
+            echo "run=${run}"
+            echo "id=${id}"
+            echo "name=${name}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download the package
+        if: steps.pkg.outputs.id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.pkg.outputs.id }}
+          run-id: ${{ steps.pkg.outputs.run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/package
+          digest-mismatch: error
+
+      - name: Attach the package to the Release
+        if: steps.pkg.outputs.id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          NAME: ${{ steps.pkg.outputs.name }}
+          RUN: ${{ steps.pkg.outputs.run }}
+        run: |
+          set -euo pipefail
+          zip="$(find "$RUNNER_TEMP/package" -type f -name "${NAME}.zip" | head -n1)"
+          [[ -n "$zip" ]] || { echo "::error title=release asset::${NAME}.zip not found"; ls -R "$RUNNER_TEMP/package"; exit 1; }
+          cd "$(dirname "$zip")"
+          sha256sum "${NAME}.zip" > "${NAME}.zip.sha256"
+          gh release upload "$TAG" "${NAME}.zip" "${NAME}.zip.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+          echo "### Attached \`${NAME}.zip\` (sha256 \`$(cut -d' ' -f1 "${NAME}.zip.sha256")\`, train run ${RUN}) to ${TAG}" >> "$GITHUB_STEP_SUMMARY"

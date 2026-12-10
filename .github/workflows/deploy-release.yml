@@ -1,0 +1,129 @@
+name: deploy-release
+
+# Redeploys a version that already went through the train (tag vX.Y.Z + GitHub Release) to ONE
+# environment. Called by the `deploy-version.yml` of each consumer (workflow_dispatch), which the
+# portal triggers through IssueOps.
+#
+# Nothing is rebuilt: `resolve` takes the zip that tag-release attached to the Release, checks it
+# against its .sha256 and hands it to the same deploy.yml the train uses (Environment rules,
+# approvals, IIS or App Service, health check).
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Tag to deploy (vX.Y.Z).
+        type: string
+        required: true
+      environment:
+        description: dev | qa | prod
+        type: string
+        required: true
+      stack:
+        type: string
+        required: true
+      vars-file-pattern:
+        type: string
+        default: devsecops/vars/vars-files-{env}.yaml
+      dry-run:
+        type: boolean
+        default: true
+      runs-on:
+        type: string
+        default: ubuntu-latest
+      deploy-runs-on:
+        description: Same JSON map as in deployment.yml, e.g. '{"dev":"iis-dev"}'.
+        type: string
+        default: '{}'
+
+permissions: {}
+
+jobs:
+  resolve:
+    name: resolve ${{ inputs.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.pkg.outputs.version }}
+      commit: ${{ steps.pkg.outputs.commit }}
+      artifact-name: ${{ steps.pkg.outputs.name }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      package-sha256: ${{ steps.pkg.outputs.sha256 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download the Release package
+        id: pkg
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.version }}
+          ENV_NAME: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error title=version::'${TAG}' is not vX.Y.Z"; exit 1; }
+          [[ "$ENV_NAME" =~ ^(dev|qa|prod)$ ]] || { echo "::error title=environment::'${ENV_NAME}' is not dev, qa or prod"; exit 1; }
+          dir="$RUNNER_TEMP/release"
+          mkdir -p "$dir"
+          if ! gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$dir" --pattern '*.zip' --pattern '*.zip.sha256'; then
+            echo "::error title=release::${TAG} has no Release or no package. Only versions tagged after tag-release started attaching the zip can be redeployed."
+            exit 1
+          fi
+          mapfile -t zips < <(find "$dir" -maxdepth 1 -type f -name '*.zip')
+          [[ ${#zips[@]} -eq 1 ]] || { echo "::error title=release::expected 1 zip in ${TAG}, found ${#zips[@]}"; ls -l "$dir"; exit 1; }
+          zip="${zips[0]}"
+          name="$(basename "$zip" .zip)"
+          [[ -f "${zip}.sha256" ]] || { echo "::error title=release::${name}.zip.sha256 is missing"; exit 1; }
+          (cd "$dir" && sha256sum --check --strict "${name}.zip.sha256")
+          sha="$(sha256sum "$zip" | cut -d' ' -f1)"
+          meta="$(unzip -p "$zip" version.json)"
+          version="$(jq -r '.version' <<< "$meta")"
+          [[ "$version" == "${TAG#v}" ]] || { echo "::error title=release::package says ${version}, tag is ${TAG}"; exit 1; }
+          commit="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq .sha)"
+          {
+            echo "version=${version}"
+            echo "commit=${commit}"
+            echo "name=${name}"
+            echo "sha256=${sha}"
+            echo "path=${zip}"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### deploy-release: ${TAG} → ${ENV_NAME}"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Package | \`${name}.zip\` (Release ${TAG}) |"
+            echo "| sha256 | \`${sha}\` |"
+            echo "| Built from | \`$(jq -r '.commit' <<< "$meta")\`, run $(jq -r '.runId' <<< "$meta") |"
+            echo "| Vars from | \`${commit}\` (the tag) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # deploy.yml downloads by artifact id from this run: re-upload the same bytes (no rebuild).
+      - name: Hand the package to deploy.yml
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.pkg.outputs.name }}
+          path: ${{ steps.pkg.outputs.path }}
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    name: ${{ inputs.environment }}
+    needs: resolve
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: ${{ inputs.environment }}
+      stack: ${{ inputs.stack }}
+      version: ${{ needs.resolve.outputs.version }}
+      artifact-name: ${{ needs.resolve.outputs.artifact-name }}
+      artifact-id: ${{ needs.resolve.outputs.artifact-id }}
+      package-sha256: ${{ needs.resolve.outputs.package-sha256 }}
+      commit: ${{ needs.resolve.outputs.commit }}
+      vars-file-pattern: ${{ inputs.vars-file-pattern }}
+      dry-run: ${{ inputs.dry-run }}
+      runs-on: ${{ fromJSON(inputs.deploy-runs-on)[inputs.environment] || inputs.runs-on }}
