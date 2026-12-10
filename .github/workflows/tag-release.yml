@@ -16,7 +16,6 @@ on:
 
 permissions:
   contents: write
-  actions: read   # find the train run of the merged PR and download its package
 
 jobs:
   tag:
@@ -74,67 +73,3 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.find.outputs.tag }}
         run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$TAG"
-
-      # Build once, promote: the zip the train built and deployed to prod is attached to the
-      # Release, so deploy-release.yml can redeploy this exact version later (the run artifact
-      # expires after 30 days). It is not rebuilt here.
-      - name: Find the package the train deployed
-        id: pkg
-        if: steps.find.outputs.tag != '' && inputs.create-release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.find.outputs.tag }}
-        run: |
-          set -euo pipefail
-          head="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
-                    --jq '[.[] | select(.merged_at != null) | .head.sha][0] // empty' 2>/dev/null || true)"
-          run=""
-          if [[ -n "$head" ]]; then
-            run="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${head}&event=pull_request&status=success&per_page=20" \
-                     --jq '[.workflow_runs[] | select(.path | endswith("/deployment.yml"))][0].id // empty')"
-          fi
-          if [[ -z "$run" ]]; then
-            echo "::warning title=release asset::No successful train run for ${head:-the PR head}: ${TAG} has no package and cannot be redeployed with deploy-release."
-            exit 0
-          fi
-          artifact="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run}/artifacts?per_page=100" \
-                      | jq -r --arg suffix "-${TAG#v}" \
-                          '[.artifacts[] | select((.expired | not) and (.name | endswith($suffix)))][0]
-                           | if . then "\(.id) \(.name)" else empty end')"
-          if [[ -z "$artifact" ]]; then
-            echo "::warning title=release asset::Run ${run} has no artifact for ${TAG}: the Release has no package."
-            exit 0
-          fi
-          read -r id name <<< "$artifact"
-          echo "Package of ${TAG}: artifact ${name} (id ${id}) from run ${run}"
-          {
-            echo "run=${run}"
-            echo "id=${id}"
-            echo "name=${name}"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Download the package
-        if: steps.pkg.outputs.id != ''
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ steps.pkg.outputs.id }}
-          run-id: ${{ steps.pkg.outputs.run }}
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/package
-          digest-mismatch: error
-
-      - name: Attach the package to the Release
-        if: steps.pkg.outputs.id != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.find.outputs.tag }}
-          NAME: ${{ steps.pkg.outputs.name }}
-          RUN: ${{ steps.pkg.outputs.run }}
-        run: |
-          set -euo pipefail
-          zip="$(find "$RUNNER_TEMP/package" -type f -name "${NAME}.zip" | head -n1)"
-          [[ -n "$zip" ]] || { echo "::error title=release asset::${NAME}.zip not found"; ls -R "$RUNNER_TEMP/package"; exit 1; }
-          cd "$(dirname "$zip")"
-          sha256sum "${NAME}.zip" > "${NAME}.zip.sha256"
-          gh release upload "$TAG" "${NAME}.zip" "${NAME}.zip.sha256" --repo "$GITHUB_REPOSITORY" --clobber
-          echo "Attached \`${NAME}.zip\` (sha256 \`$(cut -d' ' -f1 "${NAME}.zip.sha256")\`, train run ${RUN}) to ${TAG}" >> "$GITHUB_STEP_SUMMARY"

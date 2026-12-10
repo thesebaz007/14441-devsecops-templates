@@ -7,8 +7,8 @@ versión anterior, refrescar `dev` o `qa`, o volver a desplegar prod después de
 ## De dónde sale el paquete
 
 1. El tren construye el zip una vez (`ci`) y lo despliega a dev, qa y prod.
-2. Después del merge, `tag-release.yml` crea el tag `vX.Y.Z` y su Release, y le **adjunta ese mismo zip**
-   y su `.sha256`, bajados del run del tren. No recompila.
+2. Después del merge, `tag-release.yml` crea el tag `vX.Y.Z` y su Release, y `release-assets.yml` le
+   **adjunta ese mismo zip** y su `.sha256`, bajados del run del tren. No recompila.
 3. `deploy-release.yml` baja el zip del Release, verifica el sha256 y que `version.json` coincida con el tag, y llama al
    mismo `deploy.yml` del tren. Aplican las reglas del Environment (prod con aprobación), IIS o
    App Service según el vars-file, health check y restore.
@@ -16,7 +16,7 @@ versión anterior, refrescar `dev` o `qa`, o volver a desplegar prod después de
 Los vars-files se leen **del tag**, no de `main`: se despliega la versión con su configuración de ese momento.
 
 > [!IMPORTANT]
-> Solo se pueden re-desplegar las versiones tagueadas desde que `tag-release` adjunta el paquete.
+> Solo se pueden re-desplegar las versiones tagueadas con el job `assets` (abajo).
 > Los Releases anteriores no tienen zip; para esos usa el camino B de [Rollback](rollback.md).
 
 ## Desde el portal (IssueOps)
@@ -58,6 +58,20 @@ jobs:
       deploy-runs-on: '{"dev":"iis-dev"}'   # el mismo valor que en deployment.yml
 ```
 
-El job `tag` de `deployment.yml` necesita `permissions: { contents: write, actions: read }`.
-Con `actions: read` encuentra el run del tren y baja su paquete.
-Usa el mismo grupo de concurrencia que el tren, así un re-despliegue nunca se cruza con una release en curso.
+Y en `deployment.yml`, después del job `tag`:
+
+```yaml
+  assets:
+    needs: tag
+    if: needs.tag.outputs.tag != ''
+    permissions: { contents: write, actions: read }   # actions: read = encontrar el run del tren y bajar su paquete
+    uses: thesebaz007/14441-devsecops-templates/.github/workflows/release-assets.yml@main
+    with:
+      tag: ${{ needs.tag.outputs.tag }}
+```
+
+`release-assets` va aparte de `tag-release` porque pide `actions: read`. Un consumidor que todavía no
+da ese permiso sigue tagueando igual.
+
+`deploy-version.yml` usa el mismo grupo de concurrencia que el tren, así un re-despliegue nunca se cruza
+con una release en curso.
