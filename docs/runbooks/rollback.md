@@ -10,7 +10,10 @@
 
 ## B. Re-desplegar el artefacto anterior (emergencia)
 
-Los artefactos viven 30 días. Desde el run de la release buena:
+Si la versión buena tiene el zip en su Release, usa [Desplegar una versión ya liberada](deploy-version.md):
+desde el portal o con `gh workflow run deploy-version.yml -f environment=prod -f version=vX.Y.Z`.
+
+Si es un Release viejo sin paquete: los artefactos viven 30 días. Desde el run de la release buena:
 
 ```bash
 gh run download <run-id-de-la-release-buena> --repo thesebaz007/<repo> --dir ./rollback
